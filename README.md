@@ -4,9 +4,9 @@ A turntable for your Mac's menu bar. It shows what Spotify is playing as a spinn
 
 <p align="center"><img src="docs/panel.png" width="820" alt="Three SpotiBar panels, each coloured by a different album cover: warm orange, teal and violet"></p>
 
-- **The cover sets the colours.** The background is the cover itself, blurred. The progress bar, volume slider, play button and the tonearm's cartridge use the cover's most vivid colour.
+- **The cover sets the colours.** The background is the cover itself, blurred. The progress rim round the platter, the volume gauge, the play button and the tonearm's cartridge use the cover's most vivid colour.
 - **The tonearm keeps time.** The stylus rides the outermost groove when a song starts and reaches the innermost as it ends. Pause, and the arm lifts back onto its rest.
-- **Playback controls.** Previous, play or pause, next, and volume.
+- **Playback controls.** Previous, play or pause, next, and a volume knob you drag or scroll. Drag round the platter's rim to move through the song.
 - **A spinning record in the menu bar**, with the cover as its label.
 
 ## Download

@@ -7,6 +7,7 @@ on run argv
             if actionName is "previous" then previous track
             if actionName is "toggle" then playpause
             if actionName is "volume" then set sound volume to (item 2 of argv as integer)
+            if actionName is "seek" then set player position to (item 2 of argv as integer)
             if player state is stopped then return "idle"
             set stateText to "paused"
             if player state is playing then set stateText to "playing"

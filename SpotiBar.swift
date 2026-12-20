@@ -179,6 +179,8 @@ final class Player: ObservableObject {
     @Published var track = Track()
     @Published var artwork: Artwork?
     @Published var draftVolume: Double?
+    /// Where the scrubber is being held, in seconds, while it is held.
+    @Published var draftPosition: Double?
     var art: NSImage? { artwork?.image }
     var palette: Palette { artwork?.palette ?? Palette() }
     var onChange: (() -> Void)?
@@ -223,7 +225,51 @@ final class Player: ObservableObject {
         }
     }
 
-    private func update(_ next: Track) {
+    private var settle: DispatchWorkItem?
+
+    /// Turns the volume by `delta`. The knob moves at once; Spotify is told when the gesture ends, or a
+    /// moment after the last scroll, so a drag doesn't queue a command for every point it moves.
+    func turnVolume(by delta: Double, done: Bool) {
+        settle?.cancel()
+        if delta != 0 { draftVolume = min(100, max(0, (draftVolume ?? track.volume) + delta)) }
+        let commit = DispatchWorkItem { [weak self] in
+            guard let self, let volume = self.draftVolume else { return }
+            self.track.volume = volume
+            self.draftVolume = nil
+            self.send("volume", String(Int(volume.rounded())))
+        }
+        settle = commit
+        DispatchQueue.main.asyncAfter(deadline: .now() + (done ? 0 : 0.3), execute: commit)
+    }
+
+    /// Follows the pointer round the platter's rim while the scrubber is held. `turn` is how far
+    /// round the pointer is, from 0 at the top to 1 back at the top.
+    func scrub(to turn: Double) {
+        guard track.duration > 0 else { return }
+        var fraction = turn
+        if let held = draftPosition {
+            // Dragged over the top, the scrubber stops at the end of the song it was nearer instead of jumping to the other.
+            let before = held/track.duration
+            if abs(turn - before) > 0.5 { fraction = before > 0.5 ? 1 : 0 }
+        }
+        draftPosition = fraction*track.duration
+    }
+
+    /// Lets go of the scrubber and moves Spotify to where it was left.
+    func endScrub() {
+        guard let held = draftPosition else { return }
+        // A second short of the end, so letting go there doesn't skip to the next song.
+        let position = min(max(0, held), max(0, track.duration - 1))
+        track.position = position
+        draftPosition = nil
+        send("seek", String(Int(position)))
+    }
+
+    private func update(_ result: Track) {
+        var next = result
+        // A reading taken before a waiting change would move the knob or the scrubber back for a moment.
+        if pending.contains(where: { $0.first == "volume" }) { next.volume = track.volume }
+        if pending.contains(where: { $0.first == "seek" }) { next.position = track.position }
         let changed = track.cover != next.cover
         let now = Date()
         angle = rotation(now).truncatingRemainder(dividingBy: 360)
@@ -255,22 +301,79 @@ final class Player: ObservableObject {
     }
 }
 
+/// A 12-inch record from above: satin bands of groove broken by glossy gaps between tracks, a smooth
+/// lead-in at the rim and run-out by the label, and light that stays put while the label turns.
 struct Vinyl: View {
     @ObservedObject var player: Player
+    /// Where one track ends and the next begins, as radii on the 132-point disc.
+    static let gaps: [Double] = [73.5, 85.5, 98, 108.5, 119.5]
+
+    /// Two opposite streaks of light, as stops round a circle with the streaks at a quarter and three quarters.
+    static func streaks(_ color: Color, peaks: (Double, Double), halfWidth: Double) -> Gradient {
+        let profile: [(Double, Double)] = [(-1, 0), (-0.6, 0.12), (-0.32, 0.42), (-0.12, 0.84), (0, 1), (0.12, 0.84), (0.32, 0.42), (0.6, 0.12), (1, 0)]
+        var stops = [Gradient.Stop(color: color.opacity(0), location: 0)]
+        for (centre, peak) in [(0.25, peaks.0), (0.75, peaks.1)] {
+            stops += profile.map { Gradient.Stop(color: color.opacity(peak*$0.1), location: centre + $0.0*halfWidth) }
+        }
+        return Gradient(stops: stops + [Gradient.Stop(color: color.opacity(0), location: 1)])
+    }
+
     var body: some View {
-        let dark = Color(white: 0.045)
+        let accent = player.palette.accent
         ZStack {
-            Circle().fill(AngularGradient(colors: [dark,dark,.init(white: 0.34),dark,dark,dark,
-                dark,dark,.init(white: 0.39),dark,dark,dark,dark], center: .center, angle: .degrees(255)))
-            Canvas { ctx, rect in
-                for i in 1...83 {
-                    let inset = 2 + CGFloat(i)*0.94
-                    let ring = Path(ellipseIn: CGRect(origin: .zero, size: rect).insetBy(dx: inset, dy: inset))
-                    ctx.stroke(ring, with: .color(.black.opacity(i % 17 == 0 ? 0.85 : 0.42)), lineWidth: i % 17 == 0 ? 1.6 : 0.45)
+            Canvas { ctx, size in
+                let edge = size.width/2
+                ctx.translateBy(x: edge, y: edge)
+                func ring(_ r: Double) -> Path { Path(ellipseIn: CGRect(x: -r, y: -r, width: 2*r, height: 2*r)) }
+                func noise(_ r: Double) -> Double { 0.5 + 0.26*sin(r*0.83 + 1.3) + 0.15*sin(r*2.31 + 0.4) + 0.09*sin(r*4.9 + 2.2) }
+                let inner = 59.5, outer = 128.0
+                let grooved = Path { $0.addPath(ring(outer)); $0.addPath(ring(inner)) }
+                let light = Vinyl.streaks(.white, peaks: (0.50, 0.58), halfWidth: 0.115)
+                let gloss = Vinyl.streaks(.white, peaks: (0.34, 0.40), halfWidth: 0.115)
+                let second = Vinyl.streaks(.white, peaks: (0.16, 0.12), halfWidth: 0.05)
+                // The record picks up a little of the cover's colour from the glass around it.
+                let sheen = Vinyl.streaks(accent, peaks: (0.13, 0.10), halfWidth: 0.16)
+
+                ctx.fill(ring(edge), with: .color(Color(white: 0.028)))
+                // Grooves scatter light, so the playing surface is a shade lighter than smooth vinyl.
+                ctx.fill(grooved, with: .color(.white.opacity(0.05)), style: FillStyle(eoFill: true))
+                ctx.fill(ring(edge), with: .conicGradient(sheen, center: .zero, angle: .degrees(315)))
+                ctx.fill(ring(edge), with: .conicGradient(second, center: .zero, angle: .degrees(160)))
+                ctx.fill(ring(edge), with: .conicGradient(light, center: .zero, angle: .degrees(225)))
+
+                // Loud and quiet passages pack the groove differently, which shows as bands across the light.
+                let bands = Gradient(stops: (0...60).map {
+                    let t = Double($0)/60
+                    return Gradient.Stop(color: .black.opacity(0.06 + 0.34*noise(inner + t*(outer - inner))), location: t)
+                })
+                ctx.fill(grooved, with: .radialGradient(bands, center: .zero, startRadius: inner, endRadius: outer), style: FillStyle(eoFill: true))
+                var r = inner + 0.8, i = 0.0
+                while r < outer - 0.3 {
+                    if !Vinyl.gaps.contains(where: { abs($0 - r) < 1.05 }) {
+                        let grain = (sin(i*12.9898)*43758.5453).truncatingRemainder(dividingBy: 1).magnitude
+                        ctx.stroke(ring(r), with: .color(.black.opacity(0.24 + 0.4*grain)), lineWidth: 0.4 + 0.2*grain)
+                    }
+                    r += 0.97; i += 1
                 }
+                // Between tracks the vinyl is smooth: black out of the light, brighter than the groove in it.
+                for gap in Vinyl.gaps {
+                    ctx.stroke(ring(gap), with: .color(.black.opacity(0.8)), lineWidth: 1.5)
+                    ctx.stroke(ring(gap), with: .conicGradient(gloss, center: .zero, angle: .degrees(225)), lineWidth: 1.5)
+                }
+
+                // Run-out: smooth and glossy, with the spiral's last turn and the locked groove.
+                let runout = Path { $0.addPath(ring(inner)); $0.addPath(ring(46)) }
+                ctx.fill(runout, with: .color(.black.opacity(0.42)), style: FillStyle(eoFill: true))
+                ctx.stroke(ring(inner), with: .color(.black.opacity(0.7)), lineWidth: 0.7)
+                ctx.stroke(ring(56.4), with: .color(.black.opacity(0.55)), lineWidth: 0.5)
+                ctx.stroke(ring(51.6), with: .color(.black.opacity(0.75)), lineWidth: 0.8)
+                ctx.stroke(ring(50.7), with: .color(.white.opacity(0.07)), lineWidth: 0.4)
+
+                // The rim is a raised bead that catches a thin line of light.
+                ctx.stroke(ring(outer + 0.2), with: .color(.black.opacity(0.6)), lineWidth: 0.6)
+                ctx.stroke(ring(edge - 1.7), with: .color(.white.opacity(0.09)), lineWidth: 0.8)
+                ctx.stroke(ring(edge - 0.6), with: .color(.black.opacity(0.9)), lineWidth: 1.2)
             }
-            Circle().strokeBorder(.black.opacity(0.85), lineWidth: 2)
-            Circle().fill(.black.opacity(0.68)).frame(width: 113)
             TimelineView(.animation(minimumInterval: 1/30, paused: !player.track.playing)) { time in
                 ZStack {
                     Circle().fill(Color(white: 0.84))
@@ -283,10 +386,24 @@ struct Vinyl: View {
                 }.foregroundStyle(Color(white: 0.1)).frame(width: 92,height: 92).clipShape(Circle())
                     .rotationEffect(.degrees(player.rotation(time.date)))
             }
-            Circle().fill(.black).frame(width: 8).overlay(Circle().stroke(.white.opacity(0.65)))
+            // The label is paper pressed into the vinyl: a soft sheen, the ring the press leaves, and
+            // the deck's spindle through the hole. None of it turns with the record.
+            Canvas { ctx, size in
+                ctx.translateBy(x: size.width/2, y: size.height/2)
+                func ring(_ r: Double) -> Path { Path(ellipseIn: CGRect(x: -r, y: -r, width: 2*r, height: 2*r)) }
+                ctx.fill(ring(46), with: .linearGradient(Gradient(colors: [.white.opacity(0.20), .clear, .black.opacity(0.20)]),
+                                                         startPoint: CGPoint(x: -30, y: -36), endPoint: CGPoint(x: 30, y: 36)))
+                ctx.stroke(ring(45.6), with: .color(.black.opacity(0.5)), lineWidth: 0.9)
+                ctx.stroke(ring(14.6), with: .color(.black.opacity(0.14)), lineWidth: 0.6)
+                ctx.stroke(ring(15.2), with: .color(.white.opacity(0.13)), lineWidth: 0.5)
+                ctx.fill(ring(5), with: .color(.black.opacity(0.55)))
+                ctx.fill(ring(3.6), with: .radialGradient(Gradient(colors: [Color(white: 1), Color(white: 0.74), Color(white: 0.3)]),
+                                                          center: CGPoint(x: -1.1, y: -1.3), startRadius: 0, endRadius: 4.6))
+                ctx.stroke(ring(3.6), with: .color(.black.opacity(0.75)), lineWidth: 0.5)
+            }
         }.frame(width: 264,height: 264)
-        // A hairline of light keeps the disc's edge readable against dark glass.
-        .overlay(Circle().strokeBorder(.white.opacity(0.14), lineWidth: 1))
+        // A hairline of light keeps the disc's edge readable against the platter.
+        .overlay(Circle().strokeBorder(.white.opacity(0.10), lineWidth: 1))
     }
 }
 
@@ -296,6 +413,8 @@ struct Vinyl: View {
 struct Tonearm: View {
     let playing: Bool
     let progress: Double
+    /// While the scrubber is held the arm keeps up with the hand instead of gliding.
+    let scrubbing: Bool
     /// The cartridge body takes the cover's accent.
     let tint: Color
 
@@ -410,7 +529,7 @@ struct Tonearm: View {
             ctx.fill(Path(ellipseIn: CGRect(x: -2.3, y: -2.6, width: 1.7, height: 1.7)), with: .color(.white.opacity(0.75)))
         }.frame(width: Tonearm.frame.width, height: Tonearm.frame.height)
         .rotationEffect(.degrees(angle), anchor: UnitPoint(x: Tonearm.hub.x/Tonearm.frame.width, y: Tonearm.hub.y/Tonearm.frame.height))
-        .animation(.linear(duration: 1.45), value: progress)
+        .animation(scrubbing ? .easeOut(duration: 0.1) : .linear(duration: 1.45), value: progress)
         .animation(.easeInOut(duration: 0.68).delay(playing ? 0 : 0.14), value: playing)
         // Lifted off the record, the arm throws a longer, softer shadow.
         .shadow(color: .black.opacity(0.4),radius: playing ? 1.2 : 4,x: 2,y: playing ? 2 : 7)
@@ -468,115 +587,207 @@ struct Backdrop: View {
     }
 }
 
-struct Scrubber: View {
-    let position: Double, duration: Double
+/// A knurled metal volume knob inside a gauge of the cover's accent. Drag up or to the right to
+/// turn it up, or scroll over it.
+struct Knob: View {
+    @ObservedObject var player: Player
     let tint: Color
+
     var body: some View {
-        let fraction = duration > 0 ? min(1, max(0, position/duration)) : 0
-        VStack(spacing: 6) {
-            GeometryReader { geo in
-                Capsule().fill(.primary.opacity(0.18))
-                Capsule().fill(tint).frame(width: max(5, geo.size.width*fraction))
-            }.frame(height: 5)
-            HStack {
-                Text(clock(position))
-                Spacer()
-                Text(clock(duration))
-            }.font(.system(size: 10.5, weight: .medium)).monospacedDigit().foregroundStyle(.secondary)
-        }.animation(.linear(duration: 1.45), value: fraction)
-    }
-    private func clock(_ seconds: Double) -> String {
-        let s = max(0, Int(seconds))
-        return String(format: "%d:%02d", s/60, s%60)
+        let volume = player.draftVolume ?? player.track.volume, level = min(1, max(0, volume/100))
+        ZStack {
+            Circle().trim(from: 0, to: 0.75)
+                .stroke(.primary.opacity(0.18), style: StrokeStyle(lineWidth: 3, lineCap: .round))
+                .rotationEffect(.degrees(135))
+            Circle().trim(from: 0, to: 0.75*level)
+                .stroke(tint, style: StrokeStyle(lineWidth: 3, lineCap: .round))
+                .rotationEffect(.degrees(135))
+            Canvas { ctx, size in
+                let r = size.width/2
+                ctx.translateBy(x: r, y: r)
+                func disc(_ r: Double) -> Path { Path(ellipseIn: CGRect(x: -r, y: -r, width: 2*r, height: 2*r)) }
+                ctx.fill(disc(r), with: .linearGradient(Gradient(colors: [Color(white: 0.44), Color(white: 0.05)]),
+                                                        startPoint: CGPoint(x: -r*0.6, y: -r), endPoint: CGPoint(x: r*0.6, y: r)))
+                for i in 0..<40 {
+                    let a = Double(i)/40 * 2 * .pi
+                    let notch = Path {
+                        $0.move(to: CGPoint(x: cos(a)*(r - 0.5), y: sin(a)*(r - 0.5)))
+                        $0.addLine(to: CGPoint(x: cos(a)*(r - 3.4), y: sin(a)*(r - 3.4)))
+                    }
+                    ctx.stroke(notch, with: .color(.black.opacity(0.55)), lineWidth: 0.8)
+                }
+                // The brushed cap's highlights stay where the light is; only the pointer turns.
+                let whites: [Double] = [0.96, 0.56, 0.9, 0.5, 0.96, 0.56, 0.9, 0.5, 0.96]
+                ctx.fill(disc(r - 4.2), with: .conicGradient(Gradient(colors: whites.map { Color(white: $0) }), center: .zero, angle: .degrees(-50)))
+                ctx.stroke(disc(r - 4.2), with: .color(.black.opacity(0.6)), lineWidth: 0.7)
+            }.frame(width: 36,height: 36).shadow(color: .black.opacity(0.4),radius: 2.5,x: 1,y: 2)
+            Capsule().fill(Color(white: 0.08)).frame(width: 2.5,height: 8).offset(y: -8)
+                .rotationEffect(.degrees(-135 + 270*level))
+            Image(systemName: level > 0 ? "speaker.wave.2.fill" : "speaker.slash.fill").font(.system(size: 7.5, weight: .semibold))
+                .foregroundStyle(.secondary).offset(y: 22)
+        }.frame(width: 52,height: 52)
+        // A change that comes from Spotify eases in; one from the hand follows it exactly.
+        .animation(player.draftVolume == nil ? .easeOut(duration: 0.2) : nil, value: level)
+        .overlay { KnobInput { player.turnVolume(by: $0, done: $1) } }
+        .accessibilityElement().accessibilityLabel("Volume").accessibilityValue("\(Int(volume.rounded())) percent")
+        .accessibilityAdjustableAction { player.turnVolume(by: $0 == .increment ? 5 : -5, done: true) }
     }
 }
 
+/// The knob's mouse handling, in AppKit because SwiftUI has no gesture for the scroll wheel.
+struct KnobInput: NSViewRepresentable {
+    /// Called with a change in volume, and whether the gesture is over.
+    let turn: (Double, Bool) -> Void
+
+    func makeNSView(context: Context) -> Surface {
+        let view = Surface()
+        view.toolTip = "Volume"
+        return view
+    }
+    func updateNSView(_ view: Surface, context: Context) { view.turn = turn }
+
+    final class Surface: NSView {
+        var turn: (Double, Bool) -> Void = { _, _ in }
+        override func mouseDown(with event: NSEvent) {}
+        override func mouseDragged(with event: NSEvent) { turn((event.deltaX - event.deltaY)*0.8, false) }
+        override func mouseUp(with event: NSEvent) { turn(0, true) }
+        override func scrollWheel(with event: NSEvent) {
+            // Up means louder for the hand, whichever way the system is set to scroll.
+            let up = event.isDirectionInvertedFromDevice ? -event.scrollingDeltaY : event.scrollingDeltaY
+            turn(up*(event.hasPreciseScrollingDeltas ? 0.15 : 2), false)
+        }
+    }
+}
+
+/// The whole panel is one turntable on a plinth of glass: the song where a deck carries its badge,
+/// the scrubber round the platter's rim, the transport and the volume along the front edge.
 struct Panel: View {
     @ObservedObject var player: Player
+
+    static let plinth = CGSize(width: 264, height: 352)
+    /// The backdrop left showing round the plinth.
+    static let margin = 10.0
+    /// The deck's parts are drawn at their full size, then the deck as a whole is scaled to the plinth.
+    static let scale = 0.82
+    /// The record's spindle on the plinth. The platter sits left of centre, as on a real deck, to leave the arm room.
+    static let spindle = CGPoint(x: 126, y: 162)
+
     var body: some View {
-        let song = player.track, look = player.palette
-        VStack(spacing: 12) {
+        let song = player.track, look = player.palette, size = Panel.plinth
+        let position = player.draftPosition ?? song.position
+        ZStack(alignment: .topLeading) {
             deck(song, look)
-            console(song, look)
+            if song.connected, song.duration > 0 { scrubber(song, position) }
+            VStack(alignment: .leading, spacing: 1) {
+                Text(song.title).font(.system(size: 15, weight: .bold)).lineLimit(1)
+                if song.connected {
+                    Text(song.artist).font(.system(size: 12)).foregroundStyle(.secondary).lineLimit(1)
+                }
+            }.frame(width: 190, alignment: .leading).offset(x: 16,y: 11)
             if song.connected {
-                transport(song, look)
-                volume(song, look)
+                Text("\(clock(position)) / \(clock(song.duration))")
+                    .font(.system(size: 10, weight: .medium)).monospacedDigit().foregroundStyle(.secondary)
+                    .offset(x: 16,y: 263).allowsHitTesting(false)
+                controls(song, look).offset(x: 16,y: 288)
+            } else {
+                // With nothing to control, the front edge says what is needed instead.
+                Text(song.artist).font(.system(size: 12)).foregroundStyle(.secondary).lineLimit(2)
+                    .frame(width: size.width - 32,height: 52, alignment: .leading).offset(x: 16,y: 288)
             }
-        }.buttonStyle(.plain).padding(16).frame(width: 340)
+            Menu {
+                Button("Open Spotify") { NSWorkspace.shared.open(URL(fileURLWithPath: "/Applications/Spotify.app")) }
+                Button("Quit SpotiBar") { NSApp.terminate(nil) }
+            } label: { Image(systemName: "ellipsis").font(.system(size: 13, weight: .semibold)).frame(width: 26,height: 20) }
+                .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize().offset(x: size.width - 31,y: 262)
+        }.frame(width: size.width,height: size.height, alignment: .topLeading)
+        // The plinth's corners follow the popover's own, so the margin is the same width all the way
+        // round. The minimum stands in if the popover doesn't say what its corner is.
+        .glassEffect(look.glass, in: ConcentricRectangle(corners: .concentric(minimum: 12), isUniform: true))
+        .buttonStyle(.plain).padding(Panel.margin)
         .background { Backdrop(artwork: player.artwork, dark: look.dark) }
         .environment(\.colorScheme, look.dark ? .dark : .light)
         .preferredColorScheme(look.dark ? .dark : .light)
         .animation(.easeInOut(duration: 0.6), value: player.artwork?.id)
     }
 
-    /// The record's spindle within the deck. The platter sits left of centre, as on a real deck, to leave the arm room.
-    static let spindle = CGPoint(x: 144, y: 174)
+    private func clock(_ seconds: Double) -> String {
+        let s = max(0, Int(seconds))
+        return String(format: "%d:%02d", s/60, s%60)
+    }
 
-    /// The turntable, on a plinth of glass.
+    /// The rim is the scrubber's handle as well: press on it and drag round the platter to move
+    /// through the song. The band that takes the press is wider than the rim, to be easy to catch.
+    private func scrubber(_ song: Track, _ position: Double) -> some View {
+        let reach = 122.0
+        return Color.clear.frame(width: 2*reach,height: 2*reach)
+            .contentShape(Circle().inset(by: 12).stroke(lineWidth: 24))
+            .gesture(DragGesture(minimumDistance: 0).onChanged { drag in
+                let turn = atan2(drag.location.x - reach, reach - drag.location.y)/(2 * .pi)
+                player.scrub(to: turn < 0 ? turn + 1 : turn)
+            }.onEnded { _ in player.endScrub() })
+            .pointerStyle(.link)
+            .accessibilityElement().accessibilityLabel("Position")
+            .accessibilityValue("\(clock(position)) of \(clock(song.duration))")
+            .accessibilityAdjustableAction {
+                player.draftPosition = position + ($0 == .increment ? 10 : -10)
+                player.endScrub()
+            }
+            .position(Panel.spindle)
+    }
+
+    /// The platter, the record and the arm.
     private func deck(_ song: Track, _ look: Palette) -> some View {
-        let spindle = Panel.spindle
+        let scale = Panel.scale, size = Panel.plinth
+        let spindle = CGPoint(x: Panel.spindle.x/scale, y: Panel.spindle.y/scale)
         let arm = CGSize(width: spindle.x + Tonearm.mount.width - Tonearm.hub.x, height: spindle.y + Tonearm.mount.height - Tonearm.hub.y)
+        let scrubbing = player.draftPosition != nil
+        let progress = song.duration > 0 ? min(1, max(0, (player.draftPosition ?? song.position)/song.duration)) : 0
         return ZStack(alignment: .topLeading) {
             Ellipse().fill(look.accent.opacity(0.55)).frame(width: 236,height: 24)
-                .blur(radius: 16).position(x: spindle.x,y: spindle.y + 122)
-            Vinyl(player: player).shadow(color: .black.opacity(0.35),radius: 9,y: 7)
-                .position(spindle)
+                .blur(radius: 16).position(x: spindle.x,y: spindle.y + 128)
+            // The platter shows as a rim round the record, and the rim is the scrubber: it fills
+            // clockwise from the top as the song plays, and thickens while it is held.
+            ZStack {
+                Circle().fill(LinearGradient(colors: [Color(white: 0.32), Color(white: 0.09)], startPoint: .topLeading, endPoint: .bottomTrailing))
+                Circle().strokeBorder(.white.opacity(0.18), lineWidth: 1)
+                Circle().trim(from: 0, to: progress)
+                    .stroke(look.accent, style: StrokeStyle(lineWidth: scrubbing ? 5.6 : 3.4, lineCap: .round))
+                    .rotationEffect(.degrees(-90)).padding(3.6)
+                    .animation(scrubbing ? nil : .linear(duration: 1.45), value: progress)
+                    .animation(.easeOut(duration: 0.15), value: scrubbing)
+            }.frame(width: 278,height: 278).shadow(color: .black.opacity(0.35),radius: 9,y: 7).position(spindle)
+            Vinyl(player: player).position(spindle)
             TonearmBase().offset(arm)
-            Tonearm(playing: song.playing, progress: song.duration > 0 ? song.position/song.duration : 0, tint: look.accent).offset(arm)
-            Text("Now Playing").font(.system(size: 15, weight: .semibold)).padding(.leading, 18).padding(.top, 14)
-            Menu {
-                Button("Open Spotify") { NSWorkspace.shared.open(URL(fileURLWithPath: "/Applications/Spotify.app")) }
-                Button("Quit SpotiBar") { NSApp.terminate(nil) }
-            } label: { Image(systemName: "ellipsis").font(.system(size: 14, weight: .semibold)).frame(width: 26,height: 24) }
-                .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize().offset(x: 271,y: 281)
-        }.frame(width: 308,height: 316)
-        .glassEffect(look.glass, in: RoundedRectangle(cornerRadius: 36, style: .continuous))
+            Tonearm(playing: song.playing, progress: progress, scrubbing: scrubbing, tint: look.accent).offset(arm)
+        }.frame(width: size.width/scale,height: size.height/scale, alignment: .topLeading)
+        .scaleEffect(scale, anchor: .topLeading)
+        .frame(width: size.width,height: size.height, alignment: .topLeading)
+        .allowsHitTesting(false)
     }
 
-    private func console(_ song: Track, _ look: Palette) -> some View {
-        VStack(spacing: 12) {
-            VStack(spacing: 3) {
-                Text(song.title).font(.system(size: 19,weight: .bold)).lineLimit(1).minimumScaleFactor(0.85)
-                Text(song.artist).font(.system(size: 13)).foregroundStyle(.secondary).multilineTextAlignment(.center).lineLimit(2)
+    /// The front edge: transport where a deck has its start button, volume where it has its pitch control.
+    private func controls(_ song: Track, _ look: Palette) -> some View {
+        HStack(spacing: 0) {
+            GlassEffectContainer(spacing: 6) {
+                HStack(spacing: 8) {
+                    Button { player.send("previous") } label: {
+                        Image(systemName: "backward.fill").frame(width: 40,height: 40).contentShape(Circle())
+                    }.glassEffect(.regular.interactive(), in: Circle())
+                    // A puck of the cover's accent, seated in a glass bezel.
+                    Button { player.send("toggle") } label: {
+                        Image(systemName: song.playing ? "pause.fill" : "play.fill").font(.system(size: 19))
+                            .foregroundStyle(look.onAccent).contentTransition(.symbolEffect(.replace))
+                            .frame(width: 42,height: 42).background(look.accent.gradient, in: Circle())
+                            .frame(width: 52,height: 52).contentShape(Circle())
+                    }.glassEffect(.regular.interactive(), in: Circle())
+                    Button { player.send("next") } label: {
+                        Image(systemName: "forward.fill").frame(width: 40,height: 40).contentShape(Circle())
+                    }.glassEffect(.regular.interactive(), in: Circle())
+                }.font(.system(size: 14, weight: .semibold))
             }
-            if song.connected { Scrubber(position: song.position, duration: song.duration, tint: look.accent) }
-        }.padding(.horizontal, 20).padding(.vertical, 16).frame(maxWidth: .infinity)
-        .glassEffect(look.glass, in: RoundedRectangle(cornerRadius: 28, style: .continuous))
-    }
-
-    private func transport(_ song: Track, _ look: Palette) -> some View {
-        GlassEffectContainer(spacing: 6) {
-            HStack(spacing: 16) {
-                Button { player.send("previous") } label: {
-                    Image(systemName: "backward.fill").frame(width: 50,height: 50).contentShape(Circle())
-                }.glassEffect(.regular.interactive(), in: Circle())
-                // A puck of the cover's accent, seated in a glass bezel.
-                Button { player.send("toggle") } label: {
-                    Image(systemName: song.playing ? "pause.fill" : "play.fill").font(.system(size: 24))
-                        .foregroundStyle(look.onAccent).contentTransition(.symbolEffect(.replace))
-                        .frame(width: 54,height: 54).background(look.accent.gradient, in: Circle())
-                        .frame(width: 66,height: 66).contentShape(Circle())
-                }.glassEffect(.regular.interactive(), in: Circle())
-                Button { player.send("next") } label: {
-                    Image(systemName: "forward.fill").frame(width: 50,height: 50).contentShape(Circle())
-                }.glassEffect(.regular.interactive(), in: Circle())
-            }.font(.system(size: 17, weight: .semibold))
-        }
-    }
-
-    private func volume(_ song: Track, _ look: Palette) -> some View {
-        HStack(spacing: 10) {
-            Image(systemName: "speaker.fill")
-            Slider(value: Binding(get: { player.draftVolume ?? song.volume }, set: { player.draftVolume = $0 }), in: 0...100) { editing in
-                if !editing, let v = player.draftVolume {
-                    player.send("volume", String(Int(v)))
-                    player.draftVolume = nil
-                }
-            }.tint(look.accent)
-            Image(systemName: "speaker.wave.3.fill")
-        }.font(.system(size: 12)).foregroundStyle(.secondary)
-        .padding(.horizontal, 16).frame(height: 40)
-        .glassEffect(look.glass, in: Capsule())
+            Spacer(minLength: 0)
+            Knob(player: player, tint: look.accent)
+        }.frame(width: Panel.plinth.width - 32,height: 52)
     }
 }
 
