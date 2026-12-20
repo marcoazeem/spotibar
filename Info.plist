@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+<key>CFBundleExecutable</key><string>SpotiBar</string>
+<key>CFBundleIdentifier</key><string>local.spotibar.player</string>
+<key>CFBundleIconFile</key><string>SpotiBar.icns</string>
+<key>CFBundleName</key><string>SpotiBar</string>
+<key>CFBundlePackageType</key><string>APPL</string>
+<key>CFBundleVersion</key><string>5</string>
+<key>LSUIElement</key><true/>
+<key>NSAppleEventsUsageDescription</key><string>SpotiBar reads album artwork and playback state and controls playback in Spotify Desktop.</string>
+</dict></plist>
